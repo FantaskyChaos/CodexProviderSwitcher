@@ -332,7 +332,7 @@ struct CodexStore: @unchecked Sendable {
         targetProvider: String,
         targetWindow: Int?
     ) throws -> ContextPreflight {
-        let rolloutURL = URL(fileURLWithPath: task.rolloutPath)
+        let rolloutURL = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
         let state = try rolloutContextState(at: rolloutURL)
 
         guard let latestInput = state.latestInputTokens, let targetWindow else {
@@ -437,9 +437,7 @@ struct CodexStore: @unchecked Sendable {
         }
 
         for task in tasksToRewrite {
-            guard FileManager.default.fileExists(atPath: task.rolloutPath) else {
-                throw SwitcherError.missingFile("找不到任务历史：\(task.rolloutPath)")
-            }
+            _ = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
         }
 
         let databaseBackup = try backupDatabase()
@@ -450,7 +448,7 @@ struct CodexStore: @unchecked Sendable {
 
         do {
             for task in tasksToRewrite {
-                let rolloutURL = URL(fileURLWithPath: task.rolloutPath)
+                let rolloutURL = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
                 let rolloutBackup = try uniqueBackupURL(
                     for: rolloutURL,
                     label: "provider-switch"
@@ -492,6 +490,7 @@ struct CodexStore: @unchecked Sendable {
     }
 
     func rolloutContextState(at url: URL) throws -> RolloutContextState {
+        let url = try resolvedRolloutURL(at: url)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw SwitcherError.missingFile("找不到任务历史：\(url.path)")
         }
@@ -596,9 +595,10 @@ struct CodexStore: @unchecked Sendable {
         }
 
         var windows: Set<Int> = []
-        for path in rows where FileManager.default.fileExists(atPath: path) {
+        for path in rows {
+            guard let url = try? resolvedRolloutURL(at: URL(fileURLWithPath: path)) else { continue }
             if let value = try? latestContextWindow(
-                at: URL(fileURLWithPath: path)
+                at: url
             ) {
                 windows.insert(value)
             }
@@ -633,6 +633,16 @@ struct CodexStore: @unchecked Sendable {
     }
 
     private func readTail(at url: URL, maximumBytes: UInt64) throws -> Data {
+        if url.pathExtension == "zst" {
+            var tail = Data()
+            try forEachChunk(in: url) { chunk in
+                tail.append(chunk)
+                if tail.count > maximumBytes {
+                    tail.removeFirst(tail.count - Int(maximumBytes))
+                }
+            }
+            return tail
+        }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let fileSize = try handle.seekToEnd()
@@ -641,13 +651,12 @@ struct CodexStore: @unchecked Sendable {
     }
 
     private func countCompactions(at url: URL) throws -> Int {
+        let url = try resolvedRolloutURL(at: url)
         let needle = Data(#""type":"compacted""#.utf8)
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
         var count = 0
         var overlap = Data()
 
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+        try forEachChunk(in: url) { chunk in
             var searchable = overlap
             searchable.append(chunk)
             var searchRange = searchable.startIndex..<searchable.endIndex
@@ -668,6 +677,62 @@ struct CodexStore: @unchecked Sendable {
         portableReplay: Bool = false,
         allowDroppingOpaqueHistory: Bool = false
     ) throws -> (changedRecords: Int, compatibilityFixes: Int, providerRecords: Int) {
+        if url.pathExtension == "zst" {
+            let originalAttributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            let plainURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: plainURL) }
+            guard FileManager.default.createFile(atPath: plainURL.path, contents: nil) else {
+                throw SwitcherError.invalidData("无法创建会话临时文件")
+            }
+            let plainOutput = try FileHandle(forWritingTo: plainURL)
+            do {
+                try forEachChunk(in: url) { try plainOutput.write(contentsOf: $0) }
+                try plainOutput.close()
+            } catch {
+                try? plainOutput.close()
+                throw error
+            }
+            let result = try rewriteRollout(
+                at: plainURL, expectedThreadID: expectedThreadID, provider: provider,
+                portableReplay: portableReplay, allowDroppingOpaqueHistory: allowDroppingOpaqueHistory
+            )
+            let compressedURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+            defer { try? FileManager.default.removeItem(at: compressedURL) }
+            guard FileManager.default.createFile(atPath: compressedURL.path, contents: nil) else {
+                throw SwitcherError.invalidData("无法创建压缩会话临时文件")
+            }
+            let compressedOutput = try FileHandle(forWritingTo: compressedURL)
+            let process = Process()
+            process.executableURL = try zstdExecutableURL()
+            process.arguments = ["-q", "-c", plainURL.path]
+            process.standardOutput = compressedOutput
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+                try compressedOutput.close()
+            } catch {
+                try? compressedOutput.close()
+                throw SwitcherError.invalidData("Zstandard 历史压缩失败：\(error.localizedDescription)")
+            }
+            guard process.terminationStatus == 0 else {
+                throw SwitcherError.invalidData("Zstandard 历史压缩失败，原文件未修改")
+            }
+            let currentAttributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard currentAttributes[.size] as? NSNumber == originalAttributes[.size] as? NSNumber,
+                  currentAttributes[.modificationDate] as? Date == originalAttributes[.modificationDate] as? Date else {
+                throw SwitcherError.unsafe("修复期间会话仍有新内容写入，已停止替换；请等会话完成后重试")
+            }
+            if let permissions = originalAttributes[.posixPermissions] {
+                try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: compressedURL.path)
+            }
+            guard rename(compressedURL.path, url.path) == 0 else {
+                throw SwitcherError.invalidData("无法原子替换压缩会话历史：\(String(cString: strerror(errno)))")
+            }
+            return result
+        }
         let originalAttributes = try FileManager.default.attributesOfItem(atPath: url.path)
         let temporaryURL = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
@@ -799,10 +864,7 @@ struct CodexStore: @unchecked Sendable {
         task: CodexTask,
         targetProvider: String
     ) throws -> Int {
-        let url = URL(fileURLWithPath: task.rolloutPath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw SwitcherError.missingFile("找不到任务历史：\(url.path)")
-        }
+        let url = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
         var count = 0
         try forEachLine(in: url) { data, _ in
             guard targetProvider == "openai",
@@ -826,7 +888,8 @@ struct CodexStore: @unchecked Sendable {
 
     func replayCompatibility(task: CodexTask) throws -> ReplayCompatibility {
         var result = ReplayCompatibility()
-        try forEachLine(in: URL(fileURLWithPath: task.rolloutPath)) { data, _ in
+        let url = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
+        try forEachLine(in: url) { data, _ in
             guard let record = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw SwitcherError.invalidData("历史记录不是有效的 JSON 对象")
             }
@@ -862,11 +925,13 @@ struct CodexStore: @unchecked Sendable {
     }
 
     private func requiresPortableReplay(task: CodexTask, targetProvider: String) throws -> Bool {
-        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: task.rolloutPath))
-        defer { try? handle.close() }
-        let header = try handle.read(upToCount: 64 * 1024) ?? Data()
-        guard let line = header.split(separator: 0x0A).first,
-              let record = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+        let url = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
+        var firstLine: Data?
+        try forEachLine(in: url) { data, _ in
+            if firstLine == nil { firstLine = data }
+        }
+        guard let firstLine,
+              let record = try JSONSerialization.jsonObject(with: firstLine) as? [String: Any],
               record["type"] as? String == "session_meta",
               let payload = record["payload"] as? [String: Any],
               let sourceProvider = payload["model_provider"] as? String else {
@@ -876,11 +941,65 @@ struct CodexStore: @unchecked Sendable {
         return try replayCompatibility(task: task).hasReplayFailure
     }
 
-    func providerBoundItemIDCount(task: CodexTask) throws -> Int {
-        let url = URL(fileURLWithPath: task.rolloutPath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw SwitcherError.missingFile("找不到任务历史：\(url.path)")
+    private func resolvedRolloutURL(at url: URL) throws -> URL {
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        if url.pathExtension == "jsonl" {
+            let compressed = url.appendingPathExtension("zst")
+            if FileManager.default.fileExists(atPath: compressed.path) { return compressed }
         }
+        throw SwitcherError.missingFile("找不到任务历史：\(url.path) 或其 Zstandard 压缩文件")
+    }
+
+    func zstdExecutableURL() throws -> URL {
+        let candidates = [
+            "/opt/homebrew/bin/zstd",
+            "/usr/local/bin/zstd",
+            "/usr/bin/zstd"
+        ]
+        if let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            return URL(fileURLWithPath: path)
+        }
+        throw SwitcherError.missingFile("找不到 zstd，无法读取压缩会话历史。可通过 Homebrew 安装 zstd。")
+    }
+
+    private func forEachChunk(in url: URL, _ body: (Data) throws -> Void) throws {
+        if url.pathExtension != "zst" {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try body(chunk)
+            }
+            return
+        }
+        let process = Process()
+        process.executableURL = try zstdExecutableURL()
+        process.arguments = ["-dcq", url.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            throw SwitcherError.invalidData("无法启动 Zstandard 解压程序：\(error.localizedDescription)")
+        }
+        let output = pipe.fileHandleForReading
+        do {
+            while let chunk = try output.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try body(chunk)
+            }
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw SwitcherError.invalidData("Zstandard 历史文件解压失败，原文件未修改")
+            }
+        } catch {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+            throw error
+        }
+    }
+
+    func providerBoundItemIDCount(task: CodexTask) throws -> Int {
+        let url = try resolvedRolloutURL(at: URL(fileURLWithPath: task.rolloutPath))
         var count = 0
         try forEachLine(in: url) { data, _ in
             guard data.range(of: Data(#""retained_source""#.utf8)) != nil,
@@ -1040,12 +1159,13 @@ struct CodexStore: @unchecked Sendable {
         in url: URL,
         _ body: (Data, Bool) throws -> Void
     ) throws {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        var resolvedURL = url
+        if !FileManager.default.fileExists(atPath: resolvedURL.path), resolvedURL.pathExtension == "jsonl" {
+            resolvedURL = try resolvedRolloutURL(at: resolvedURL)
+        }
         var buffer = Data()
         let newline = Data([0x0A])
-
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+        try forEachChunk(in: resolvedURL) { chunk in
             buffer.append(chunk)
             while let range = buffer.range(of: newline) {
                 let line = Data(buffer[..<range.lowerBound])

@@ -15,11 +15,13 @@
 - 兼容新版 Codex 分页索引：修复保留每条原记录的字节位置和文件长度。
 - 较大的历史工具图片无损归档到 `~/.codex/provider-switch-assets/<thread-id>/`，回放改用文件路径，降低大请求导致的断流风险。
 - 所有写入均保留数据库和 rollout 备份。
+- 兼容 Codex 自动生成的 `.jsonl.zst` 压缩历史。切换前备份压缩原件，校验后重新压缩并原子替换。
 
 ## 要求
 
 - macOS 14 或更新版本
 - Swift 6 工具链
+- 压缩历史和相关自测需要 `zstd`，可用 `brew install zstd` 安装。
 
 ## 构建
 

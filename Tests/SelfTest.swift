@@ -19,6 +19,7 @@ struct SelfTest {
         try testSafeSwitchUpdatesJSONLAndDatabaseWithBackups()
         try testBatchSwitchChecksIndependentRootsAndWritesOnce()
         try testSafeSwitchFromOfficialToExternal()
+        try testSwitchSupportsZstandardRollouts()
         try testProviderBoundItemIDsBlockEvenForcedSwitch()
         try testRetainedSourceMessageIDsDoNotBlockSwitch()
         try testPortableReplayPreservesConversationAndToolLinks()
@@ -33,6 +34,74 @@ struct SelfTest {
         try runOptionalCompatibilityRepair()
         try runRequestedReplayRepairs()
         print("All CodexProviderSwitcher self-tests passed.")
+    }
+
+    private static func testSwitchSupportsZstandardRollouts() throws {
+        let fixture = try Fixture(inputTokens: 1_000)
+        defer { fixture.cleanup() }
+        let store = CodexStore(codexHome: fixture.root)
+        let task = try require(store.loadTasks().first { $0.id == Fixture.sourceID }, "Compressed task missing")
+        let originalURL = URL(fileURLWithPath: task.rolloutPath)
+        let compressedURL = originalURL.appendingPathExtension("zst")
+        let originalBytes = try Data(contentsOf: originalURL)
+        let backupInput = fixture.root.appendingPathComponent("original.jsonl")
+        try originalBytes.write(to: backupInput)
+        let process = Process()
+        process.executableURL = try store.zstdExecutableURL()
+        process.arguments = ["-q", "-f", backupInput.path, "-o", compressedURL.path]
+        try process.run()
+        process.waitUntilExit()
+        try expect(process.terminationStatus == 0, "Could not create compressed fixture")
+        try FileManager.default.removeItem(at: originalURL)
+        let originalCompressedBytes = try Data(contentsOf: compressedURL)
+
+        let preflight = try store.preflight(task: task, targetProvider: "openai")
+        try expect(preflight.level == .safe, "Compressed rollout did not pass preflight")
+        let boundCount = try store.providerBoundItemIDCount(task: task)
+        try expect(boundCount == 0, "Compressed provider-bound scan failed")
+        let result = try store.switchTask(task: task, targetProvider: "openai")
+        let compressedBackup = URL(fileURLWithPath: try require(result.rolloutBackups.first, "Compressed backup missing"))
+        let backupBytes = try Data(contentsOf: compressedBackup)
+        try expect(backupBytes == originalCompressedBytes, "Compressed source backup changed")
+        try expect(!FileManager.default.fileExists(atPath: originalURL.path), "Switch recreated stale uncompressed rollout path")
+        let verify = Process()
+        verify.executableURL = try store.zstdExecutableURL()
+        verify.arguments = ["-tq", compressedURL.path]
+        try verify.run()
+        verify.waitUntilExit()
+        try expect(verify.terminationStatus == 0, "Rewritten compressed rollout is corrupt")
+        let decoded = Process()
+        decoded.executableURL = try store.zstdExecutableURL()
+        decoded.arguments = ["-dcq", compressedURL.path]
+        let pipe = Pipe()
+        decoded.standardOutput = pipe
+        try decoded.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        decoded.waitUntilExit()
+        try expect(decoded.terminationStatus == 0, "Could not inspect rewritten compressed rollout")
+        let header = try require(output.split(separator: 0x0A).first, "Compressed rollout has no header")
+        let record = try JSONSerialization.jsonObject(with: Data(header)) as? [String: Any]
+        let payload = record?["payload"] as? [String: Any]
+        try expect(payload?["model_provider"] as? String == "openai", "Compressed rollout provider was not switched")
+        let updated = try require(store.loadTasks().first { $0.id == Fixture.sourceID }, "Updated compressed task missing")
+        try expect(updated.provider == "openai", "Compressed task database provider was not switched")
+        try expect(output.count == originalBytes.count, "Decoded rollout size changed")
+        try expect(output.split(separator: 0x0A).map(\.count) == originalBytes.split(separator: 0x0A).map(\.count),
+                   "Decoded rollout offsets changed")
+        let directPath = CodexTask(
+            id: updated.id, title: updated.title, preview: updated.preview, indexedTitle: updated.indexedTitle,
+            provider: updated.provider, model: updated.model, rolloutPath: compressedURL.path,
+            workspacePath: updated.workspacePath, updatedAt: updated.updatedAt, archived: updated.archived,
+            threadSource: updated.threadSource, parentThreadID: updated.parentThreadID
+        )
+        let reverseCheck = try store.preflight(task: directPath, targetProvider: "custom")
+        try expect(reverseCheck.level == .safe, "Direct compressed path did not pass reverse preflight")
+        _ = try store.switchTask(task: directPath, targetProvider: "custom")
+        let restored = try require(store.loadTasks().first { $0.id == updated.id }, "Reverse-switched task missing")
+        try expect(restored.provider == "custom" && restored.rolloutPath == originalURL.path,
+                   "Reverse switch did not preserve the database path and update the provider")
+        let afterReverse = try store.preflight(task: restored, targetProvider: "custom")
+        try expect(afterReverse.level == .alreadyTarget, "Reverse switch did not update compressed provider metadata")
     }
 
     private static func runRequestedReplayRepairs() throws {
